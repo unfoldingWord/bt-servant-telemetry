@@ -1,6 +1,6 @@
 {
   "name": "@bt-servant-telemetry/web",
-  "version": "0.6.3",
+  "version": "0.7.2",
   "private": true,
   "type": "module",
   "scripts": {
