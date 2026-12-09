@@ -172,6 +172,8 @@ Or use the GitHub website. The PR body should have three parts: a summary of the
 - CI runs automatically. Green is required. If it is red, click through to the failing job and paste the error to Claude Code.
 - Ian runs a Codex review and posts the findings on the PR. Fix every finding, including the ones marked low. Push the fix and say the PR is ready for another look.
 - Once CI is green and the Codex review is clean, merge the PR yourself with **Squash and merge**.
+  - GitHub will still show **Review required**, because `develop` requires an approval. If you are on the bypass list, tick **Merge without waiting for requirements to be met (bypass rules)** and choose **Squash and merge**. From the terminal, `gh pr merge <number> --squash --admin` does the same.
+  - The bypass is only for `develop`. Never use it on `main`.
   - If GitHub says the branch is out of date, click **Update branch**, wait for CI to go green again, then merge. `develop` only accepts PRs that are current with it.
   - A few minutes after the merge, the dev dashboard is running your change.
 - Releases from `develop` to `main` (and on to production) stay with Ian. You never merge into `main`.
