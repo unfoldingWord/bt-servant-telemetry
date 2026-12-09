@@ -1,6 +1,9 @@
 import { env, applyD1Migrations } from 'cloudflare:test';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runBackfill } from '../../src/backfill/index.js';
+import { ingestBatch } from '../../src/ingest/upsert.js';
+import { redact } from '../../src/ingest/redact.js';
+import { runReconcile } from '../../src/scheduled/reconcile.js';
 import { sampleLogMessages } from '../fixtures/sample-tail-events.js';
 
 declare module 'cloudflare:test' {
@@ -195,5 +198,58 @@ describe('runBackfill', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toMatchObject({
       offset: 'evt-2',
     });
+  });
+});
+
+/**
+ * Issue #51: turns the live tail missed and the nightly reconcile recovered
+ * used to land in D1 with no `posthog_queued_at`, so the flush never sent them.
+ */
+describe('reconcile queues recovered chat turns for PostHog', () => {
+  const NOW = 1788400000000;
+  const chatTurn = sampleLogMessages.find((m) => m.includes('"event":"chat_turn"'))!;
+  const backfillEnv = () => ({
+    ...env,
+    CF_API_TOKEN: 'token',
+    CF_ACCOUNT_ID: 'account-id',
+    SOURCE_WORKER_NAME: 'bt-servant-worker',
+  });
+
+  /** One page holding the chat turn, then an empty page to end the loop. */
+  function telemetryWithTurn(): typeof fetch {
+    return vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            result: { events: { events: [buildApiEvent('evt-1', JSON.parse(chatTurn))] } },
+          })
+        )
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ result: { events: { events: [] } } })));
+  }
+
+  async function queuedAt(): Promise<number | null | undefined> {
+    const row = await env.DB.prepare(
+      "SELECT posthog_queued_at AS q FROM events WHERE event = 'chat_turn'"
+    ).first<{ q: number | null }>();
+    return row?.q;
+  }
+
+  it('stamps a turn the tail missed with the reconcile run time', async () => {
+    await runReconcile(backfillEnv(), NOW, telemetryWithTurn());
+    expect(await queuedAt()).toBe(NOW);
+  });
+
+  it('leaves a turn the tail already queued with its own stamp', async () => {
+    const evt = await redact(chatTurn, env.PII_HASH_SALT);
+    await ingestBatch(env.DB, [evt!], { posthogQueuedAt: 111 });
+    await runReconcile(backfillEnv(), NOW, telemetryWithTurn());
+    expect(await queuedAt()).toBe(111);
+  });
+
+  it('still stores manual backfill turns without queueing them', async () => {
+    await runBackfill(backfillEnv(), { since: NOW - 1000, until: NOW }, telemetryWithTurn());
+    expect(await queuedAt()).toBeNull();
   });
 });

@@ -93,8 +93,8 @@ export type IngestOptions = {
   sessionGapMs?: number;
   /**
    * Stamp chat turns for PostHog delivery (ms epoch of this ingest). Omit to
-   * store without queueing - the backfill does, so history stays out of
-   * PostHog.
+   * store without queueing - the manual backfill script does, so history
+   * stays out of PostHog. Tail ingest and the nightly reconcile both set it.
    */
   posthogQueuedAt?: number;
 };
