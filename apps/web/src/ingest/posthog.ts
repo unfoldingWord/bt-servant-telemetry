@@ -1,7 +1,13 @@
 import { PostHog, type PostHogOptions } from 'posthog-node';
 import type { CleanEvent } from '@bt-servant-telemetry/shared';
 import { EVENT_COLUMN_LIST, rowToCleanEvent, type EventRow } from './event-row.js';
-import { DELETE_TEXT, loadSpooledText, sweepExpiredText, type SpooledText } from './text.js';
+import {
+  DELETE_TEXT,
+  TEXT_STATUS,
+  loadSpooledText,
+  sweepExpiredText,
+  type SpooledText,
+} from './text.js';
 import { MAX_TOOL_CALLS, toolCallUuid, toolNames, toolUseBlocks } from './tool-calls.js';
 
 /**
@@ -51,6 +57,16 @@ import { MAX_TOOL_CALLS, toolCallUuid, toolNames, toolUseBlocks } from './tool-c
  * tick that dies mid-send simply leaves its rows unmarked for the next one.
  * `turn_id` as the event uuid — and a uuid derived from it for every span —
  * makes the resulting resend idempotent.
+ *
+ * HISTORY (issue #51). Rows a hand-run stamp queued with `posthog_backfill = 1`
+ * (sql/posthog-backfill-stamp.sql) ride the same queue, but only in what a
+ * tick's live turns leave of FLUSH_LIMIT, newest first. They come in two
+ * kinds: old chat turns, sent like any turn, and `request_received` rows from
+ * before the first chat_turn, sent as one plain `chat_request` event each,
+ * because those requests have no turn facts to make a generation from. Every
+ * history event carries `backfilled: true` and writes person properties with
+ * `$set_once`, so an old value can fill a blank but never overwrite a current
+ * one; newest first means the newest old value is the one that sticks.
  */
 
 export type PostHogEnv = {
@@ -119,6 +135,16 @@ function tokens(evt: CleanEvent, value: number | null): number | undefined {
   return failed(evt) ? (value ?? 0) : num(value);
 }
 
+/**
+ * What a HISTORY row carries beyond its stored facts: the person's first-seen
+ * time (earliest `users.first_seen_ts` across orgs, since one PostHog person
+ * spans them) and, for a `chat_request`, its derived event uuid.
+ */
+export type HistoryFacts = { firstSeenTs: number | null; uuid: string | null };
+
+/** The plain event a pre-chat_turn `request_received` becomes. */
+export const HISTORY_REQUEST_EVENT = 'chat_request';
+
 /** Drop `undefined` and `null` so the event payload stays compact and typed. */
 function compact(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -162,7 +188,8 @@ function conversationProperties(
  */
 export function toGenerationProperties(
   evt: CleanEvent,
-  text?: SpooledText
+  text?: SpooledText,
+  history?: HistoryFacts
 ): Record<string, unknown> {
   const tools = toolNames(evt);
   return compact({
@@ -213,11 +240,72 @@ export function toGenerationProperties(
     tools_called: tools.length > 0 ? tools : undefined,
     tool_call_count: evt.tool_calls === null ? undefined : evt.tool_calls.length,
     // Why this turn does or does not carry conversation text (ingest/text.ts).
-    text_status: evt.text_status,
+    text_status: history ? historyTextStatus(evt, text) : evt.text_status,
     // ── conversation: tool_use blocks + scrubbed text, when present ──
     ...conversationProperties(evt, text),
-    $set: personProperties(evt),
+    ...personUpdate(evt, history),
   });
+}
+
+/**
+ * A history turn's text is long gone. A status that would claim otherwise
+ * (none recorded, or `scrubbed` with nothing spooled) says so instead; an
+ * honest reason already stored (`off`, `scrub_failed`, ...) is kept.
+ */
+function historyTextStatus(evt: CleanEvent, text: SpooledText | undefined): string | null {
+  if (text) return evt.text_status;
+  const claimsText = evt.text_status === null || evt.text_status === TEXT_STATUS.scrubbed;
+  return claimsText ? TEXT_STATUS.backfillNoText : evt.text_status;
+}
+
+/**
+ * Live events keep person properties current with `$set`. History events use
+ * `$set_once` and add `first_seen`, and are flagged `backfilled` so they can be
+ * filtered out or audited.
+ */
+function personUpdate(evt: CleanEvent, history?: HistoryFacts): Record<string, unknown> {
+  if (!history) return { $set: personProperties(evt) };
+  const firstSeen =
+    history.firstSeenTs === null ? undefined : new Date(history.firstSeenTs).toISOString();
+  return {
+    backfilled: true,
+    $set_once: { ...personProperties(evt), ...compact({ first_seen: firstSeen }) },
+  };
+}
+
+/**
+ * A pre-chat_turn request as PostHog's plain `chat_request` event. These rows
+ * predate turn facts, so there is no model, token count or language to send:
+ * only who asked, through which client, and when.
+ */
+export function toRequestProperties(
+  evt: CleanEvent,
+  history: HistoryFacts
+): Record<string, unknown> {
+  return compact({
+    request_id: evt.request_id,
+    org: evt.org,
+    client_id: evt.client_id,
+    transport: evt.transport,
+    chat_type: evt.chat_type,
+    ...personUpdate(evt, history),
+  });
+}
+
+/**
+ * Deterministic uuid for a history `chat_request`: the first 16 bytes of
+ * SHA-256 over its stored key, stamped as an RFC 9562 version 8 uuid. Same
+ * row, same id, so a resent batch is idempotent in PostHog like everything
+ * else this module sends. `request_received` has no engine-minted uuid of its
+ * own, and the `chat_request:` prefix keeps the id off any other event's.
+ */
+export async function requestUuid(requestId: string, ts: number): Promise<string> {
+  const data = new TextEncoder().encode(`chat_request:${requestId}:${ts}`);
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', data)).slice(0, 16);
+  bytes[6] = ((bytes[6] as number) & 0x0f) | 0x80; // version 8
+  bytes[8] = ((bytes[8] as number) & 0x3f) | 0x80; // RFC variant
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /** Person properties kept current on every turn; drives cohorts (Q9) and People filters (Q3). */
@@ -233,7 +321,8 @@ function personProperties(evt: CleanEvent): Record<string, unknown> {
 
 /** One `$ai_span` per tool call, parented to the turn's trace. */
 export function toToolCallSpans(
-  evt: CleanEvent
+  evt: CleanEvent,
+  history?: HistoryFacts
 ): Array<{ uuid: string; timestamp: Date; properties: Record<string, unknown> }> {
   return (evt.tool_calls ?? []).map((call, i) => {
     const uuid = toolCallUuid(evt.turn_id as string, i);
@@ -256,6 +345,7 @@ export function toToolCallSpans(
         org: evt.org,
         client_id: evt.client_id,
         engine_version: evt.engine_version,
+        backfilled: history ? true : undefined,
       }),
     };
   });
@@ -296,14 +386,36 @@ function createClient(env: PostHogEnv): PostHog | null {
 const SELECT_SETTLED = `
   SELECT ${EVENT_COLUMN_LIST} FROM events
    WHERE posthog_queued_at IS NOT NULL AND posthog_emitted_at IS NULL
-     AND posthog_queued_at <= ?1
+     AND posthog_queued_at <= ?1 AND posthog_backfill IS NULL
      AND event = 'chat_turn' AND user_hash IS NOT NULL AND turn_id IS NOT NULL
    ORDER BY posthog_queued_at, ts
    LIMIT ${FLUSH_LIMIT}`;
 
+/**
+ * The newest unsent HISTORY rows, up to ?1 - what this tick's live turns left
+ * of FLUSH_LIMIT. No settle cutoff: their sessions settled long ago. The
+ * subquery reads the person's first-seen time; one PostHog person spans orgs,
+ * so it takes the earliest.
+ */
+const SELECT_HISTORY = `
+  SELECT ${EVENT_COLUMN_LIST},
+         (SELECT MIN(u.first_seen_ts) FROM users u WHERE u.user_hash = events.user_hash)
+           AS first_seen_ts
+    FROM events
+   WHERE posthog_queued_at IS NOT NULL AND posthog_emitted_at IS NULL
+     AND posthog_backfill = 1 AND user_hash IS NOT NULL
+     AND ((event = 'chat_turn' AND turn_id IS NOT NULL) OR event = 'request_received')
+   ORDER BY ts DESC
+   LIMIT ?1`;
+
+type HistoryRow = EventRow & { first_seen_ts: number | null };
+
 /** Final marker, written only once PostHog has accepted the batch. */
 const MARK_EMITTED = `UPDATE events SET posthog_emitted_at = ?1
-  WHERE request_id = ?2 AND event = 'chat_turn' AND ts = ?3`;
+  WHERE request_id = ?2 AND event = ?3 AND ts = ?4`;
+
+/** One queued row on its way out: a live turn, or a history row with its extra facts. */
+type Outgoing = { evt: CleanEvent; history?: HistoryFacts };
 
 function warn(event: string, turns: number, error: unknown): void {
   console.warn(
@@ -316,17 +428,44 @@ function warn(event: string, turns: number, error: unknown): void {
   );
 }
 
+/** Event-level, never $set: the same person can appear in both environments. */
+function environmentOf(env: PostHogEnv): Record<string, string> {
+  return env.ENVIRONMENT ? { environment: env.ENVIRONMENT } : {};
+}
+
+/** Capture one queued row: a history request as one `chat_request`, anything else as a turn. */
+function captureOutgoing(
+  client: PostHog,
+  out: Outgoing,
+  text: SpooledText | undefined,
+  env: PostHogEnv
+): void {
+  const { evt, history } = out;
+  if (history && evt.event === 'request_received') {
+    client.capture({
+      distinctId: evt.user_hash as string,
+      event: HISTORY_REQUEST_EVENT,
+      properties: { ...toRequestProperties(evt, history), ...environmentOf(env) },
+      timestamp: new Date(evt.ts),
+      // Always set for a request row: selectOutgoing derives it.
+      uuid: history.uuid as string,
+    });
+    return;
+  }
+  captureTurn(client, evt, text, env, history);
+}
+
 /** Capture one turn: its tool-call spans first, then the generation they belong to. */
 function captureTurn(
   client: PostHog,
   evt: CleanEvent,
   text: SpooledText | undefined,
-  env: PostHogEnv
+  env: PostHogEnv,
+  history?: HistoryFacts
 ): void {
   const distinctId = evt.user_hash as string;
-  // Event-level, never $set: the same person can appear in both environments.
-  const environment = env.ENVIRONMENT ? { environment: env.ENVIRONMENT } : {};
-  for (const span of toToolCallSpans(evt)) {
+  const environment = environmentOf(env);
+  for (const span of toToolCallSpans(evt, history)) {
     client.capture({
       distinctId,
       event: '$ai_span',
@@ -338,7 +477,7 @@ function captureTurn(
   client.capture({
     distinctId,
     event: '$ai_generation',
-    properties: { ...toGenerationProperties(evt, text), ...environment },
+    properties: { ...toGenerationProperties(evt, text, history), ...environment },
     timestamp: new Date(evt.ts),
     // turn_id is a UUID minted per turn by the engine. Using it as the
     // event uuid makes a retried or replayed send idempotent in PostHog.
@@ -349,7 +488,7 @@ function captureTurn(
 /** Capture every turn and drain the client; throws if PostHog rejected the batch. */
 async function sendGenerations(
   client: PostHog,
-  turns: CleanEvent[],
+  turns: Outgoing[],
   texts: Map<string, SpooledText>,
   env: PostHogEnv
 ): Promise<void> {
@@ -364,8 +503,9 @@ async function sendGenerations(
   // shutting down: the tick has already failed, nothing will be marked, and a
   // second drain would only replay the same retries against a dead endpoint.
   for (let i = 0; i < turns.length; i += SEND_CHUNK_TURNS) {
-    for (const evt of turns.slice(i, i + SEND_CHUNK_TURNS)) {
-      captureTurn(client, evt, texts.get(evt.turn_id as string), env);
+    for (const out of turns.slice(i, i + SEND_CHUNK_TURNS)) {
+      const text = out.evt.turn_id === null ? undefined : texts.get(out.evt.turn_id);
+      captureOutgoing(client, out, text, env);
     }
     await client.flush();
   }
@@ -382,8 +522,29 @@ export type FlushSummary = {
   hasKey: boolean;
   eligible: number;
   sent: number;
+  /** How many of `eligible` were history rows (issue #51 backfill). */
+  history: number;
   sweptText: number;
 };
+
+/** The settled live turns, then history rows in whatever room they leave. */
+async function selectOutgoing(db: D1Database, env: PostHogEnv, nowMs: number): Promise<Outgoing[]> {
+  const live = await db
+    .prepare(SELECT_SETTLED)
+    .bind(nowMs - posthogSettleMs(env.POSTHOG_SETTLE_SECONDS))
+    .all<EventRow>();
+  const out: Outgoing[] = live.results.map((row) => ({ evt: rowToCleanEvent(row) }));
+  const room = FLUSH_LIMIT - out.length;
+  if (room <= 0) return out;
+  const old = await db.prepare(SELECT_HISTORY).bind(room).all<HistoryRow>();
+  for (const row of old.results) {
+    const evt = rowToCleanEvent(row);
+    const uuid =
+      evt.event === 'request_received' ? await requestUuid(evt.request_id, evt.ts) : null;
+    out.push({ evt, history: { firstSeenTs: row.first_seen_ts, uuid } });
+  }
+  return out;
+}
 
 /**
  * Emit every settled, unsent turn as an `$ai_generation` (plus one `$ai_span`
@@ -414,29 +575,27 @@ export async function flushQueuedTurns(
 ): Promise<FlushSummary> {
   const sweptText = await sweepExpiredText(db, nowMs);
   const client = createClient(env);
-  if (!client) return { hasKey: false, eligible: 0, sent: 0, sweptText };
+  if (!client) return { hasKey: false, eligible: 0, sent: 0, history: 0, sweptText };
 
-  const settled = await db
-    .prepare(SELECT_SETTLED)
-    .bind(nowMs - posthogSettleMs(env.POSTHOG_SETTLE_SECONDS))
-    .all<EventRow>();
-  const turns = settled.results.map(rowToCleanEvent);
-  if (turns.length === 0) return { hasKey: true, eligible: 0, sent: 0, sweptText };
-  const texts = await loadSpooledText(
-    db,
-    turns.map((evt) => evt.turn_id as string)
-  );
+  const outgoing = await selectOutgoing(db, env, nowMs);
+  const history = outgoing.filter((out) => out.history).length;
+  if (outgoing.length === 0) return { hasKey: true, eligible: 0, sent: 0, history, sweptText };
+  const turnIds = outgoing.flatMap(({ evt }) => (evt.turn_id === null ? [] : [evt.turn_id]));
+  const texts = await loadSpooledText(db, turnIds);
 
+  const eligible = outgoing.length;
   try {
-    await sendGenerations(client, turns, texts, env);
+    await sendGenerations(client, outgoing, texts, env);
     await db.batch([
-      ...turns.map((evt) => db.prepare(MARK_EMITTED).bind(nowMs, evt.request_id, evt.ts)),
-      ...turns.map((evt) => db.prepare(DELETE_TEXT).bind(evt.turn_id)),
+      ...outgoing.map(({ evt }) =>
+        db.prepare(MARK_EMITTED).bind(nowMs, evt.request_id, evt.event, evt.ts)
+      ),
+      ...turnIds.map((turnId) => db.prepare(DELETE_TEXT).bind(turnId)),
     ]);
-    return { hasKey: true, eligible: turns.length, sent: turns.length, sweptText };
+    return { hasKey: true, eligible, sent: eligible, history, sweptText };
   } catch (error) {
-    warn('posthog_emit_failed', turns.length, error);
+    warn('posthog_emit_failed', eligible, error);
     // nothing marked, nothing deleted: the next tick sends these again
-    return { hasKey: true, eligible: turns.length, sent: 0, sweptText };
+    return { hasKey: true, eligible, sent: 0, history, sweptText };
   }
 }

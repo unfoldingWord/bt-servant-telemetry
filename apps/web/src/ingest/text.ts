@@ -30,6 +30,12 @@ export const TEXT_STATUS = {
    * keeps it from claiming `scrubbed` when the words are already gone.
    */
   spoolExpired: 'spool_expired',
+  /**
+   * Sent by the one-off history backfill (issue #51), long after the one-day
+   * spool: whatever text the turn had is gone. Set only on the event, never
+   * stored.
+   */
+  backfillNoText: 'backfill_no_text',
 } as const;
 export type TextStatus = (typeof TEXT_STATUS)[keyof typeof TEXT_STATUS];
 
