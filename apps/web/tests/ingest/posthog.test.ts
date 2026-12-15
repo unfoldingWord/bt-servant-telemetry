@@ -674,6 +674,7 @@ describe('flush summary', () => {
       hasKey: false,
       eligible: 0,
       sent: 0,
+      history: 0,
       sweptText: 0,
     });
   });
@@ -684,6 +685,7 @@ describe('flush summary', () => {
       hasKey: true,
       eligible: 0,
       sent: 0,
+      history: 0,
       sweptText: 0,
     });
   });

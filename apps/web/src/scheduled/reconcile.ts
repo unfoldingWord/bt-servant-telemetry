@@ -13,13 +13,21 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
  *
  * Patches over tail-handler downtime, missed events, or schema drift
  * without affecting the live path.
+ *
+ * Chat turns it recovers are queued for PostHog, stamped with this run's
+ * time, so the once-a-minute flush sends them like any tail-ingested turn.
+ * Turns the tail already stored keep their own stamp: the insert ignores them.
  */
 export async function runReconcile(
   env: BackfillEnv,
   nowMs: number,
   fetchImpl: typeof fetch = fetch
 ): Promise<{ intent: PostIntent; summary: BackfillSummary }> {
-  const summary = await runBackfill(env, { since: nowMs - ONE_DAY_MS, until: nowMs }, fetchImpl);
+  const summary = await runBackfill(
+    env,
+    { since: nowMs - ONE_DAY_MS, until: nowMs, posthogQueuedAt: nowMs },
+    fetchImpl
+  );
   return { intent: { kind: 'reconcile', markdown: formatReconcile(summary) }, summary };
 }
 

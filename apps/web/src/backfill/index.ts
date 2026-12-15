@@ -14,6 +14,13 @@ export type BackfillOptions = {
   since: number;
   until: number;
   pageSize?: number;
+  /**
+   * Stamp chat turns this run INSERTS for PostHog delivery (ms epoch). Turns
+   * already in D1 are left as they are, so a turn the tail queued is never
+   * queued twice. The nightly reconcile sets it, so turns the tail missed
+   * still reach PostHog; the manual backfill script leaves it unset.
+   */
+  posthogQueuedAt?: number;
 };
 
 type FetchLike = typeof fetch;
@@ -155,7 +162,11 @@ export async function runBackfill(
 
     const clean = await redactAll(messages, env.PII_HASH_SALT);
     if (clean.length > 0) {
-      await ingestBatch(env.DB, clean);
+      await ingestBatch(
+        env.DB,
+        clean,
+        options.posthogQueuedAt === undefined ? {} : { posthogQueuedAt: options.posthogQueuedAt }
+      );
       ingestedEvents += clean.length;
     }
 
