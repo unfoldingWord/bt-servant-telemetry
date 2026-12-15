@@ -180,6 +180,7 @@ describe('cron_tick heartbeat', () => {
       hasKey: false,
       eligible: 0,
       sent: 0,
+      history: 0,
       sweptText: 0,
       posted: 0,
     });
