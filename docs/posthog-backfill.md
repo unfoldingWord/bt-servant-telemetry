@@ -55,7 +55,7 @@ Run every command from `apps/web`. If your Cloudflare login can see more than on
    ```bash
    pnpm exec wrangler d1 execute bt-servant-telemetry-dev --env dev --remote --command "SELECT COUNT(*) AS left FROM events WHERE posthog_backfill = 1 AND posthog_emitted_at IS NULL"
    ```
-6. Check PostHog (see below).
+6. Wait at least 30 minutes after the queue reaches 0, then check PostHog (see below).
 
 ### Prod
 
@@ -72,11 +72,28 @@ Keep prod queries narrow (filtered by event type or by the `posthog_backfill` co
 
 ## Checking PostHog
 
+**Wait at least 30 minutes after the queue drains before counting.** PostHog accepts a burst of old events right away but can take a while to make them queryable, and it logs no ingestion warning while it does. On dev (2026-12-15), a count a few minutes after the drain showed 533 of 1,493 `chat_request` and 63 of 89 `$ai_generation`. Twenty minutes later, all of them were there, with no duplicates. A short count soon after the drain is not a loss, so don't resend on it.
+
 In PostHog, for each environment:
 
 - Count of `chat_request` with `backfilled = true` should equal the stamp's `request_received` count.
 - Count of `$ai_generation` with `backfilled = true` should equal the stamp's `chat_turn` count.
 - Running the stamp again should queue nothing, and PostHog counts shouldn't change.
+
+For example, in HogQL:
+
+```sql
+SELECT event, count() AS events, uniq(uuid) AS distinct_uuids
+FROM events
+WHERE timestamp >= toDateTime('2026-05-01') AND timestamp < now()
+  AND properties.environment = 'production'
+  AND properties.backfilled = true
+GROUP BY event
+```
+
+`$ai_generation` events mostly create no PostHog person, so their `$set_once` person properties don't apply. Only `chat_request` sets `first_seen`. That is issue #53, not a backfill failure.
+
+Dev result (2026-12-15): 1,493 `chat_request`, 89 `$ai_generation` and 1,321 `$ai_span`, matching D1, with no duplicates.
 
 ## Undo
 
