@@ -19,6 +19,8 @@
  *   7. A tick never returns success having dropped events: the client's queue
  *      is sized above the largest fan-out a tick can legally produce, because
  *      the SDK discards its oldest event silently once that queue is full.
+ *   8. Person properties travel on a plain `$set` event per turn, never on the
+ *      generation: PostHog ignores person updates on `$ai_` events (#53).
  */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { PostHog } from 'posthog-node';
@@ -42,10 +44,11 @@ import {
   flushQueuedTurns,
   posthogClientOptions,
   toGenerationProperties,
+  toPersonUpdateProperties,
   type PostHogEnv,
 } from '../../src/ingest/posthog.js';
 import { redact } from '../../src/ingest/redact.js';
-import { MAX_TOOL_CALLS, toolCallUuid } from '../../src/ingest/tool-calls.js';
+import { MAX_TOOL_CALLS, personUpdateUuid, toolCallUuid } from '../../src/ingest/tool-calls.js';
 import { buildTraceItems, sampleLogMessages } from '../fixtures/sample-tail-events.js';
 
 declare module 'cloudflare:test' {
@@ -299,7 +302,11 @@ describe('mapping a turn to $ai_generation', () => {
     // 1726 ms -> 1.726 s. PostHog's unit is seconds; this is the trap.
     expect(p.$ai_latency).toBeCloseTo(1.726, 6);
     expect(p.mode).toBe('local-test');
-    expect(p.$set).toMatchObject({ org: 'unfoldingWord', client_id: 'whatsapp' });
+    expect(p).not.toHaveProperty('$set');
+    expect(toPersonUpdateProperties(evt as NonNullable<typeof evt>)?.$set).toMatchObject({
+      org: 'unfoldingWord',
+      client_id: 'whatsapp',
+    });
   });
 
   it('carries no text when the record has none, and drops null fields', async () => {
@@ -488,7 +495,8 @@ describe('conversation text', () => {
     const p = propsOf(seen);
     expect(p.input_language).toBe('sw');
     expect(p.target_language).toBe('Tetun');
-    expect(p.$set).toMatchObject({ target_language: 'Tetun' });
+    const [person] = eventsFrom(seen, '$set') as [R];
+    expect(person.properties as R).toMatchObject({ $set: { target_language: 'Tetun' } });
   });
 
   it('keeps the text spooled when PostHog rejects the batch, and sends it on the next tick', async () => {
@@ -821,9 +829,45 @@ describe('tool calls', () => {
   });
 });
 
+describe('person properties (#53)', () => {
+  it('sends them on a plain $set event for the same person, never on the generation', async () => {
+    const seen = stubPostHogFetch();
+    await runTailAt(withPostHog, [toolTurn(turnMessage('p', NOW - MIN), NOW - MIN)], NOW);
+    await flushQueuedTurns(env.DB, withPostHog, NOW);
+
+    const [gen] = generationsFrom(seen) as [R];
+    const genProps = gen.properties as R;
+    // PostHog ignores person updates on $ai_ events, so none may ride there.
+    expect(genProps).not.toHaveProperty('$set');
+    expect(genProps).not.toHaveProperty('$set_once');
+
+    const people = eventsFrom(seen, '$set');
+    expect(people).toHaveLength(1);
+    const [person] = people as [R];
+    expect(person.distinct_id).toBe(gen.distinct_id);
+    expect(person.uuid).toBe(personUpdateUuid(U('p')));
+    expect(person.timestamp).toBe(gen.timestamp);
+    const p = person.properties as R;
+    expect(p.$set).toMatchObject({ org: 'unfoldingWord', client_id: 'whatsapp' });
+    expect(p.turn_id).toBe(U('p'));
+    expect(p.environment).toBe(genProps.environment);
+    // posthog-node may only add bookkeeping, and must not turn person processing off.
+    expect(p.$process_person_profile).not.toBe(false);
+  });
+
+  it("gives the person update its own id, stable across resends and clear of the turn's other events", () => {
+    const turnId = U('p');
+    const id = personUpdateUuid(turnId);
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    expect(personUpdateUuid(turnId)).toBe(id);
+    expect(id).not.toBe(turnId);
+    for (let i = 0; i < MAX_TOOL_CALLS; i++) expect(id).not.toBe(toolCallUuid(turnId, i));
+  });
+});
+
 describe('fan-out never outgrows the client queue', () => {
   it('sizes the queue above the largest fan-out a tick can legally produce', () => {
-    expect(MAX_EVENTS_PER_TURN).toBe(MAX_TOOL_CALLS + 1);
+    expect(MAX_EVENTS_PER_TURN).toBe(MAX_TOOL_CALLS + 2); // generation + $set + spans
     expect(POSTHOG_MAX_QUEUE_SIZE).toBeGreaterThanOrEqual(FLUSH_LIMIT * MAX_EVENTS_PER_TURN);
   });
 

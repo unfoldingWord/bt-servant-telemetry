@@ -213,8 +213,14 @@ describe('sending history', () => {
     const gen = seen.find((e) => e.event === '$ai_generation') as R;
     expect(gen.uuid).toBe(U('old'));
     expect(props(gen).backfilled).toBe(true);
+    // PostHog ignores person updates on $ai_ events (#53): they ride a plain $set event.
     expect(props(gen).$set).toBeUndefined();
-    expect(props(gen).$set_once).toEqual({
+    expect(props(gen).$set_once).toBeUndefined();
+    const person = seen.find((e) => e.event === '$set') as R;
+    expect(person.distinct_id).toBe(USER);
+    expect(props(person).backfilled).toBe(true);
+    expect(props(person).$set).toBeUndefined();
+    expect(props(person).$set_once).toEqual({
       org: 'uw',
       client_id: 'whatsapp',
       first_seen: new Date(firstSeen).toISOString(),

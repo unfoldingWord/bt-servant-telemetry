@@ -9,7 +9,7 @@ A one-time catch-up that sends to PostHog the D1 data it never received. Run it 
 | `chat_turn` with a `turn_id`, never queued                         | `$ai_generation`, plus one `$ai_span` per tool call | Written before the PostHog queue existed (`0005`), or recovered by the nightly reconcile before #56 started queuing what it recovers |
 | `request_received` from before the environment's first `chat_turn` | `chat_request` (one per request)                    | Chat turns didn't exist yet, so there was nothing to send                                                                            |
 
-Every history event carries `backfilled: true` and `environment`. History writes person properties with `$set_once`, so it only fills blanks and never overwrites a current value. That covers `org`, `client_id`, `user_country`, `target_language` and `first_seen`, where `first_seen` is the earliest `users.first_seen_ts`.
+Every history event carries `backfilled: true` and `environment`. History writes person properties with `$set_once` (on the `chat_request`, or on a turn's plain `$set` event), so it only fills blanks and never overwrites a current value. That covers `org`, `client_id`, `user_country`, `target_language` and `first_seen`, where `first_seen` is the earliest `users.first_seen_ts`.
 
 Sending order: each once-a-minute flush sends up to 200 rows. Live turns go first, and history fills whatever room is left, newest first. Every event's uuid is fixed (`turn_id` for turns, derived from `request_id` and `ts` for requests), so resending can't create duplicates.
 
@@ -91,7 +91,7 @@ WHERE timestamp >= toDateTime('2026-05-01') AND timestamp < now()
 GROUP BY event
 ```
 
-`$ai_generation` events mostly create no PostHog person, so their `$set_once` person properties don't apply. Only `chat_request` sets `first_seen`. That is issue #53, not a backfill failure.
+PostHog never creates or updates a person from an `$ai_` event and ignores `$set_once` on one (#53). So the history turns sent on 2026-12-15 (dev and prod, before v0.10.0) set no person properties. Only `chat_request` set `first_seen`. From v0.10.0 on, each turn sends its person update on a separate plain `$set` event, so a rerun would set them.
 
 Dev result (2026-12-15): 1,493 `chat_request`, 89 `$ai_generation` and 1,321 `$ai_span`, matching D1, with no duplicates.
 

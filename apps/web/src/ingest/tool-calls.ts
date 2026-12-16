@@ -103,6 +103,21 @@ export function toolCallUuid(turnId: string, index: number): string {
 }
 
 /**
+ * The index the turn's person update borrows. Spans use 0 .. MAX_TOOL_CALLS-1,
+ * so this one can never collide with a span of the same turn.
+ */
+const PERSON_UPDATE_INDEX = 0xffff;
+
+/**
+ * Deterministic id for a turn's `$set` person update, derived exactly like a
+ * span's (same turn, same id, so a resend is idempotent) but on an index no
+ * tool call can reach.
+ */
+export function personUpdateUuid(turnId: string): string {
+  return toolCallUuid(turnId, PERSON_UPDATE_INDEX);
+}
+
+/**
  * Anthropic-shaped `tool_use` blocks for the generation's assistant message.
  * Inputs are deliberately empty objects: PostHog needs only the names.
  */

@@ -11,7 +11,7 @@ import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { env, applyD1Migrations } from 'cloudflare:test';
 import { redact } from '../../src/ingest/redact.js';
 import { ingestBatch } from '../../src/ingest/upsert.js';
-import { toGenerationProperties } from '../../src/ingest/posthog.js';
+import { toGenerationProperties, toPersonUpdateProperties } from '../../src/ingest/posthog.js';
 import { rowToCleanEvent, EVENT_COLUMN_LIST, type EventRow } from '../../src/ingest/event-row.js';
 
 declare module 'cloudflare:test' {
@@ -70,7 +70,11 @@ describe('languages on the wire', () => {
     const p = toGenerationProperties(e);
     expect(p.input_language).toBe('sw');
     expect(p.target_language).toBe('Tetun');
-    expect(p.$set).toMatchObject({ target_language: 'Tetun', user_country: 'TZ' });
+    expect(p).not.toHaveProperty('$set'); // PostHog ignores person updates on $ai_ events (#53)
+    expect(toPersonUpdateProperties(e)?.$set).toMatchObject({
+      target_language: 'Tetun',
+      user_country: 'TZ',
+    });
   });
 
   it('leaves both off the generation when unknown, rather than sending null', async () => {
@@ -79,7 +83,7 @@ describe('languages on the wire', () => {
     const p = toGenerationProperties(e);
     expect(p).not.toHaveProperty('input_language');
     expect(p).not.toHaveProperty('target_language');
-    expect(p.$set).not.toHaveProperty('target_language');
+    expect(toPersonUpdateProperties(e)?.$set).not.toHaveProperty('target_language');
   });
 });
 
