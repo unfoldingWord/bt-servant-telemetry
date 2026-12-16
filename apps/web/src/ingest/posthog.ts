@@ -80,6 +80,15 @@ import {
  * history event carries `backfilled: true` and writes person properties with
  * `$set_once` (on the `chat_request` itself, or on the turn's `$set` event), so an old value can fill a blank but never overwrite a current
  * one; newest first means the newest old value is the one that sticks.
+ *
+ * LATE TURNS. PostHog applies person properties in the order it receives
+ * them, not by event timestamp (https://posthog.com/docs/product-analytics/person-properties).
+ * Tail ingest queues a turn moments after it happens, but the nightly
+ * reconcile queues a turn it recovered at the time it runs, up to a day
+ * later, after newer turns from the same person may already have been sent.
+ * A turn queued more than LATE_TURN_MS after it happened therefore updates
+ * the person with `$set_once`: it can fill a blank but never overwrite a
+ * value a newer turn has set.
  */
 
 export type PostHogEnv = {
@@ -108,6 +117,13 @@ export const FLUSH_LIMIT = 200;
  * and one `$ai_span` per tool call.
  */
 export const MAX_EVENTS_PER_TURN = MAX_TOOL_CALLS + 2;
+
+/**
+ * How long after it happened a turn may be queued and still update the
+ * person with `$set`. Tail ingest queues within seconds; the nightly
+ * reconcile queues hours later. Anything past this is a late turn.
+ */
+export const LATE_TURN_MS = 15 * 60 * 1000;
 
 /**
  * Ceiling for the SDK's in-memory queue, sized to the largest fan-out a tick
@@ -275,15 +291,22 @@ function historyTextStatus(evt: CleanEvent, text: SpooledText | undefined): stri
 }
 
 /**
- * Live events keep person properties current with `$set`. History events use
- * `$set_once` and add `first_seen`, and are flagged `backfilled` so they can be
- * filtered out or audited.
+ * Live events keep person properties current with `$set`. A late live turn
+ * (see LATE_TURN_MS) uses `$set_once`, so it cannot overwrite a value a newer
+ * turn already set. History events use `$set_once` and add `first_seen`, and
+ * are flagged `backfilled` so they can be filtered out or audited.
  *
  * Only ever placed on a plain event (`$set` or `chat_request`): PostHog
  * ignores person updates on `$ai_` events.
  */
-function personUpdate(evt: CleanEvent, history?: HistoryFacts): Record<string, unknown> {
-  if (!history) return { $set: personProperties(evt) };
+function personUpdate(
+  evt: CleanEvent,
+  history?: HistoryFacts,
+  late = false
+): Record<string, unknown> {
+  if (!history) {
+    return late ? { $set_once: personProperties(evt) } : { $set: personProperties(evt) };
+  }
   const firstSeen =
     history.firstSeenTs === null ? undefined : new Date(history.firstSeenTs).toISOString();
   return {
@@ -299,10 +322,11 @@ function personUpdate(evt: CleanEvent, history?: HistoryFacts): Record<string, u
  */
 export function toPersonUpdateProperties(
   evt: CleanEvent,
-  history?: HistoryFacts
+  history?: HistoryFacts,
+  late = false
 ): Record<string, unknown> | null {
   if (Object.keys(personProperties(evt)).length === 0 && !history) return null;
-  return compact({ turn_id: evt.turn_id, ...personUpdate(evt, history) });
+  return compact({ turn_id: evt.turn_id, ...personUpdate(evt, history, late) });
 }
 
 /**
@@ -416,7 +440,7 @@ function createClient(env: PostHogEnv): PostHog | null {
  * - which is the whole point. Binds: ?1 settle cutoff (queued at or before).
  */
 const SELECT_SETTLED = `
-  SELECT ${EVENT_COLUMN_LIST} FROM events
+  SELECT ${EVENT_COLUMN_LIST}, posthog_queued_at FROM events
    WHERE posthog_queued_at IS NOT NULL AND posthog_emitted_at IS NULL
      AND posthog_queued_at <= ?1 AND posthog_backfill IS NULL
      AND event = 'chat_turn' AND user_hash IS NOT NULL AND turn_id IS NOT NULL
@@ -442,12 +466,17 @@ const SELECT_HISTORY = `
 
 type HistoryRow = EventRow & { first_seen_ts: number | null };
 
+type SettledRow = EventRow & { posthog_queued_at: number };
+
 /** Final marker, written only once PostHog has accepted the batch. */
 const MARK_EMITTED = `UPDATE events SET posthog_emitted_at = ?1
   WHERE request_id = ?2 AND event = ?3 AND ts = ?4`;
 
-/** One queued row on its way out: a live turn, or a history row with its extra facts. */
-type Outgoing = { evt: CleanEvent; history?: HistoryFacts };
+/**
+ * One queued row on its way out: a live turn, or a history row with its extra
+ * facts. `late` marks a live turn queued long after it happened (LATE_TURN_MS).
+ */
+type Outgoing = { evt: CleanEvent; history?: HistoryFacts; late?: boolean };
 
 function warn(event: string, turns: number, error: unknown): void {
   console.warn(
@@ -484,7 +513,7 @@ function captureOutgoing(
     });
     return;
   }
-  captureTurn(client, evt, text, env, history);
+  captureTurn(client, out, text, env);
 }
 
 /**
@@ -493,10 +522,9 @@ function captureOutgoing(
  */
 function captureTurn(
   client: PostHog,
-  evt: CleanEvent,
+  { evt, history, late }: Outgoing,
   text: SpooledText | undefined,
-  env: PostHogEnv,
-  history?: HistoryFacts
+  env: PostHogEnv
 ): void {
   const distinctId = evt.user_hash as string;
   const environment = environmentOf(env);
@@ -518,7 +546,7 @@ function captureTurn(
     // event uuid makes a retried or replayed send idempotent in PostHog.
     uuid: evt.turn_id as string,
   });
-  const person = toPersonUpdateProperties(evt, history);
+  const person = toPersonUpdateProperties(evt, history, late);
   if (person) {
     client.capture({
       distinctId,
@@ -577,8 +605,11 @@ async function selectOutgoing(db: D1Database, env: PostHogEnv, nowMs: number): P
   const live = await db
     .prepare(SELECT_SETTLED)
     .bind(nowMs - posthogSettleMs(env.POSTHOG_SETTLE_SECONDS))
-    .all<EventRow>();
-  const out: Outgoing[] = live.results.map((row) => ({ evt: rowToCleanEvent(row) }));
+    .all<SettledRow>();
+  const out: Outgoing[] = live.results.map((row) => {
+    const evt = rowToCleanEvent(row);
+    return { evt, late: row.posthog_queued_at - evt.ts > LATE_TURN_MS };
+  });
   const room = FLUSH_LIMIT - out.length;
   if (room <= 0) return out;
   const old = await db.prepare(SELECT_HISTORY).bind(room).all<HistoryRow>();

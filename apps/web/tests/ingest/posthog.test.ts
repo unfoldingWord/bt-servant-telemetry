@@ -38,6 +38,7 @@ import {
 } from '../../src/scheduled/index.js';
 import {
   FLUSH_LIMIT,
+  LATE_TURN_MS,
   MAX_EVENTS_PER_TURN,
   POSTHOG_MAX_QUEUE_SIZE,
   SEND_CHUNK_TURNS,
@@ -853,6 +854,44 @@ describe('person properties (#53)', () => {
     expect(p.environment).toBe(genProps.environment);
     // posthog-node may only add bookkeeping, and must not turn person processing off.
     expect(p.$process_person_profile).not.toBe(false);
+  });
+
+  it('sends a late turn with $set_once, so it cannot overwrite what a newer turn set', async () => {
+    // PostHog applies person updates in the order it receives them, not by
+    // timestamp. The newer turn is sent first, then the nightly reconcile
+    // queues an older turn the tail missed, hours after it happened.
+    const seen = stubPostHogFetch();
+    await runTailAt(withPostHog, [turnMessage('new', NOW - MIN)], NOW);
+    await flushQueuedTurns(env.DB, withPostHog, NOW);
+    const late = NOW + 16 * 60 * MIN; // the next night's reconcile
+    await runTailAt(withPostHog, [turnMessage('old', NOW - 4 * 60 * MIN)], late);
+    await flushQueuedTurns(env.DB, withPostHog, late);
+
+    const people = eventsFrom(seen, '$set');
+    expect(people.map((e) => (e.properties as R).turn_id)).toEqual([U('new'), U('old')]);
+    const [current, stale] = people.map((e) => e.properties as R) as [R, R];
+    expect(current.$set).toMatchObject({ org: 'unfoldingWord' });
+    expect(current).not.toHaveProperty('$set_once');
+    expect(stale.$set_once).toMatchObject({ org: 'unfoldingWord' });
+    expect(stale).not.toHaveProperty('$set');
+  });
+
+  it('treats a turn as late only once it was queued more than LATE_TURN_MS after it happened', async () => {
+    const seen = stubPostHogFetch();
+    await runTailAt(
+      withPostHog,
+      [turnMessage('edge', NOW - LATE_TURN_MS), turnMessage('over', NOW - LATE_TURN_MS - 1)],
+      NOW
+    );
+    await flushQueuedTurns(env.DB, withPostHog, NOW);
+
+    const byTurn = new Map(
+      eventsFrom(seen, '$set').map((e) => [(e.properties as R).turn_id, e.properties as R])
+    );
+    expect(byTurn.get(U('edge'))).toHaveProperty('$set');
+    expect(byTurn.get(U('edge'))).not.toHaveProperty('$set_once');
+    expect(byTurn.get(U('over'))).toHaveProperty('$set_once');
+    expect(byTurn.get(U('over'))).not.toHaveProperty('$set');
   });
 
   it("gives the person update its own id, stable across resends and clear of the turn's other events", () => {
