@@ -12,7 +12,7 @@ import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
 import { env, applyD1Migrations } from 'cloudflare:test';
 import { redact } from '../../src/ingest/redact.js';
 import { ingestBatch } from '../../src/ingest/upsert.js';
-import { toGenerationProperties } from '../../src/ingest/posthog.js';
+import { toGenerationProperties, toPersonUpdateProperties } from '../../src/ingest/posthog.js';
 import { rowToCleanEvent, EVENT_COLUMN_LIST, type EventRow } from '../../src/ingest/event-row.js';
 
 declare module 'cloudflare:test' {
@@ -77,7 +77,11 @@ describe('a failed turn on the wire', () => {
     expect(p.$ai_output_tokens).toBe(0);
     expect(p).not.toHaveProperty('$ai_latency');
     // The person picks up country too, so People can be filtered by it (Q1, Q9).
-    expect(p.$set).toEqual({ org: 'unfoldingWord', client_id: 'whatsapp', user_country: 'US' });
+    expect(toPersonUpdateProperties(evt)?.$set).toEqual({
+      org: 'unfoldingWord',
+      client_id: 'whatsapp',
+      user_country: 'US',
+    });
   });
 
   it('leaves a successful turn unflagged', async () => {
